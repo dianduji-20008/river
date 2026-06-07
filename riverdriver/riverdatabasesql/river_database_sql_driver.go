@@ -555,6 +555,10 @@ func (e *Executor) JobKindList(ctx context.Context, params *riverdriver.JobKindL
 	return kinds, nil
 }
 
+func (e *Executor) JobLimitStatsList(ctx context.Context, params *riverdriver.JobLimitStatsListParams) ([]*riverdriver.JobLimitStats, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
 func (e *Executor) JobList(ctx context.Context, params *riverdriver.JobListParams) ([]*rivertype.JobRow, error) {
 	ctx = sqlctemplate.WithReplacements(ctx, map[string]sqlctemplate.Replacement{
 		"order_by_clause": {Value: params.OrderByClause},

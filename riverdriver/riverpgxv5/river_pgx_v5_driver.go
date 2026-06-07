@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/riverqueue/river/rivershared/sqlctemplate"
 	"github.com/riverqueue/river/rivershared/uniquestates"
 	"github.com/riverqueue/river/rivershared/util/dbutil"
+	"github.com/riverqueue/river/rivershared/util/hashutil"
 	"github.com/riverqueue/river/rivershared/util/ptrutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
@@ -297,6 +299,10 @@ func (e *Executor) JobDeleteMany(ctx context.Context, params *riverdriver.JobDel
 }
 
 func (e *Executor) JobGetAvailable(ctx context.Context, params *riverdriver.JobGetAvailableParams) ([]*rivertype.JobRow, error) {
+	if len(params.LimitRules) > 0 {
+		return e.jobGetAvailableWithLimits(ctx, params)
+	}
+
 	jobs, err := dbsqlc.New().JobGetAvailable(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.JobGetAvailableParams{
 		AttemptedBy:    params.ClientID,
 		MaxAttemptedBy: int32(min(params.MaxAttemptedBy, math.MaxInt32)), //nolint:gosec
@@ -308,6 +314,188 @@ func (e *Executor) JobGetAvailable(ctx context.Context, params *riverdriver.JobG
 		return nil, interpretError(err)
 	}
 	return sliceutil.MapError(jobs, jobRowFromInternal)
+}
+
+func (e *Executor) jobGetAvailableWithLimits(ctx context.Context, params *riverdriver.JobGetAvailableParams) ([]*rivertype.JobRow, error) {
+	keys := make([]string, len(params.LimitRules))
+	scopes := make([]string, len(params.LimitRules))
+	maxRunning := make([]int32, len(params.LimitRules))
+	maxStartsPerPeriod := make([]int32, len(params.LimitRules))
+	periodSeconds := make([]int64, len(params.LimitRules))
+	for i, rule := range params.LimitRules {
+		keys[i] = rule.Key
+		scopes[i] = rule.Scope
+		if scopes[i] == "" {
+			scopes[i] = "global"
+		}
+		maxRunning[i] = int32(min(rule.MaxRunning, math.MaxInt32))                 //nolint:gosec
+		maxStartsPerPeriod[i] = int32(min(rule.MaxStartsPerPeriod, math.MaxInt32)) //nolint:gosec
+		periodSeconds[i] = int64(rule.Period.Seconds())
+	}
+
+	metadataKey := params.LimitMetadataKey
+	if metadataKey == "" {
+		metadataKey = "limit_key"
+	}
+
+	if err := e.lockJobLimitRules(ctx, params, metadataKey); err != nil {
+		return nil, err
+	}
+
+	rows, err := e.dbtx.Query(schemaTemplateParam(ctx, params.Schema), `
+WITH limit_rules AS (
+    SELECT *
+    FROM unnest($1::text[], $2::text[], $3::integer[], $4::integer[], $5::bigint[])
+        AS r(key, scope, max_running, max_starts_per_period, period_seconds)
+),
+candidate_jobs AS (
+    SELECT
+        j.*,
+        j.metadata ->> $6::text AS limit_key,
+        r.scope,
+        r.max_running,
+        r.max_starts_per_period,
+        r.period_seconds,
+        coalesce(running_counts.running_count, 0) AS running_count,
+        coalesce(recent_start_counts.recent_start_count, 0) AS recent_start_count
+    FROM
+        /* TEMPLATE: schema */river_job j
+        LEFT JOIN limit_rules r ON r.key = j.metadata ->> $6::text
+        LEFT JOIN LATERAL (
+            SELECT count(*)::integer AS running_count
+            FROM /* TEMPLATE: schema */river_job running
+            WHERE
+                running.state = 'running'
+                AND running.metadata ->> $6::text = r.key
+                AND (r.scope = 'global' OR running.queue = j.queue)
+        ) running_counts ON r.key IS NOT NULL AND r.max_running > 0
+        LEFT JOIN LATERAL (
+            SELECT count(*)::integer AS recent_start_count
+            FROM /* TEMPLATE: schema */river_job recent
+            WHERE
+                recent.attempted_at >= coalesce($7::timestamptz, now()) - make_interval(secs => r.period_seconds::double precision)
+                AND recent.metadata ->> $6::text = r.key
+                AND (r.scope = 'global' OR recent.queue = j.queue)
+        ) recent_start_counts ON r.key IS NOT NULL AND r.max_starts_per_period > 0
+    WHERE
+        j.state = 'available'
+        AND j.queue = $8::text
+        AND j.scheduled_at <= coalesce($7::timestamptz, now())
+    ORDER BY
+        j.priority ASC,
+        j.scheduled_at ASC,
+        j.id ASC
+    FOR UPDATE OF j
+    SKIP LOCKED
+),
+ranked_jobs AS (
+    SELECT
+        *,
+        row_number() OVER (
+            PARTITION BY limit_key
+            ORDER BY priority ASC, scheduled_at ASC, id ASC
+        ) AS batch_rank
+    FROM candidate_jobs
+),
+locked_jobs AS (
+    SELECT *
+    FROM ranked_jobs
+    WHERE
+        max_running IS NULL
+        OR (
+            (max_running <= 0 OR batch_rank <= greatest(max_running - running_count, 0))
+            AND (max_starts_per_period <= 0 OR batch_rank <= greatest(max_starts_per_period - recent_start_count, 0))
+        )
+    ORDER BY
+        priority ASC,
+        scheduled_at ASC,
+        id ASC
+    LIMIT $9::integer
+)
+UPDATE
+    /* TEMPLATE: schema */river_job
+SET
+    state = 'running',
+    attempt = river_job.attempt + 1,
+    attempted_at = coalesce($7::timestamptz, now()),
+    attempted_by = array_append(
+        CASE WHEN array_length(river_job.attempted_by, 1) >= $10::integer
+        THEN river_job.attempted_by[array_length(river_job.attempted_by, 1) + 2 - $10::integer:]
+        ELSE river_job.attempted_by
+        END,
+        $11::text
+    )
+FROM
+    locked_jobs
+WHERE
+    river_job.id = locked_jobs.id
+RETURNING
+    river_job.*;
+`,
+		keys,
+		scopes,
+		maxRunning,
+		maxStartsPerPeriod,
+		periodSeconds,
+		metadataKey,
+		params.Now,
+		params.Queue,
+		int32(min(params.MaxToLock, math.MaxInt32)),      //nolint:gosec
+		int32(min(params.MaxAttemptedBy, math.MaxInt32)), //nolint:gosec
+		params.ClientID,
+	)
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	defer rows.Close()
+
+	jobs, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[dbsqlc.RiverJob])
+	if err != nil {
+		return nil, interpretError(err)
+	}
+
+	return sliceutil.MapError(jobs, jobRowFromInternal)
+}
+
+func (e *Executor) lockJobLimitRules(ctx context.Context, params *riverdriver.JobGetAvailableParams, metadataKey string) error {
+	lockKeys := make([]int64, 0, len(params.LimitRules))
+	seen := make(map[int64]struct{}, len(params.LimitRules))
+
+	for _, rule := range params.LimitRules {
+		scope := rule.Scope
+		if scope == "" {
+			scope = "global"
+		}
+
+		hash := hashutil.NewAdvisoryLockHash(params.AdvisoryLockPrefix)
+		hash.Write([]byte("river:job-limit:"))
+		hash.Write([]byte(params.Schema))
+		hash.Write([]byte{0})
+		hash.Write([]byte(metadataKey))
+		hash.Write([]byte{0})
+		hash.Write([]byte(scope))
+		hash.Write([]byte{0})
+		if scope == "queue" {
+			hash.Write([]byte(params.Queue))
+			hash.Write([]byte{0})
+		}
+		hash.Write([]byte(rule.Key))
+
+		key := hash.Key()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		lockKeys = append(lockKeys, key)
+	}
+
+	sort.Slice(lockKeys, func(i, j int) bool { return lockKeys[i] < lockKeys[j] })
+	for _, key := range lockKeys {
+		if _, err := e.PGAdvisoryXactLock(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (e *Executor) JobGetByID(ctx context.Context, params *riverdriver.JobGetByIDParams) (*rivertype.JobRow, error) {
@@ -547,6 +735,66 @@ func (e *Executor) JobKindList(ctx context.Context, params *riverdriver.JobKindL
 		return nil, interpretError(err)
 	}
 	return kinds, nil
+}
+
+func (e *Executor) JobLimitStatsList(ctx context.Context, params *riverdriver.JobLimitStatsListParams) ([]*riverdriver.JobLimitStats, error) {
+	metadataKey := params.MetadataKey
+	if metadataKey == "" {
+		metadataKey = "limit_key"
+	}
+
+	rows, err := e.dbtx.Query(schemaTemplateParam(ctx, params.Schema), `
+SELECT
+    metadata ->> $1::text AS key,
+    queue,
+    count(*) FILTER (WHERE state = 'available')::integer AS available,
+    count(*) FILTER (WHERE state = 'running')::integer AS running,
+    count(*) FILTER (
+        WHERE attempted_at >= coalesce($2::timestamptz, '-infinity'::timestamptz)
+    )::integer AS recent_starts
+FROM
+    /* TEMPLATE: schema */river_job
+WHERE
+    metadata ? $1::text
+    AND metadata ->> $1::text <> ''
+GROUP BY
+    metadata ->> $1::text,
+    queue
+ORDER BY
+    metadata ->> $1::text,
+    queue
+`,
+		metadataKey,
+		params.RecentSince,
+	)
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	defer rows.Close()
+
+	type row struct {
+		Key          string `db:"key"`
+		Queue        string `db:"queue"`
+		Available    int    `db:"available"`
+		Running      int    `db:"running"`
+		RecentStarts int    `db:"recent_starts"`
+	}
+	statsRows, err := pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[row])
+	if err != nil {
+		return nil, interpretError(err)
+	}
+
+	stats := make([]*riverdriver.JobLimitStats, len(statsRows))
+	for i, statsRow := range statsRows {
+		stats[i] = &riverdriver.JobLimitStats{
+			Key:          statsRow.Key,
+			Queue:        statsRow.Queue,
+			Available:    statsRow.Available,
+			Running:      statsRow.Running,
+			RecentStarts: statsRow.RecentStarts,
+		}
+	}
+	return stats, nil
 }
 
 func (e *Executor) JobList(ctx context.Context, params *riverdriver.JobListParams) ([]*rivertype.JobRow, error) {

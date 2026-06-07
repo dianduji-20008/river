@@ -150,6 +150,9 @@ See the [`InsertAndWork` example] for complete code.
 
   - [Cancelling jobs] from inside a work function.
 
+  - [Claim-time limits] for database-enforced concurrency and start-rate limits
+    across River processes.
+
   - [Error and panic handling].
 
   - [Multiple queues] to better guarantee job throughput, worker availability,
@@ -204,6 +207,7 @@ Thank you for driving the software ecosystem forward.
 [`Worker`]: https://pkg.go.dev/github.com/riverqueue/river#Worker
 [Batch job insertion]: https://riverqueue.com/docs/batch-job-insertion
 [Cancelling jobs]: https://riverqueue.com/docs/cancelling-jobs
+[Claim-time limits]: limits.md
 [Error and panic handling]: https://riverqueue.com/docs/error-handling
 [Multiple queues]: https://riverqueue.com/docs/multiple-queues
 [Periodic and cron jobs]: https://riverqueue.com/docs/periodic-jobs

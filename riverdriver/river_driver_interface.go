@@ -217,6 +217,7 @@ type Executor interface {
 	JobInsertFull(ctx context.Context, params *JobInsertFullParams) (*rivertype.JobRow, error)
 	JobInsertFullMany(ctx context.Context, jobs *JobInsertFullManyParams) ([]*rivertype.JobRow, error)
 	JobKindList(ctx context.Context, params *JobKindListParams) ([]string, error)
+	JobLimitStatsList(ctx context.Context, params *JobLimitStatsListParams) ([]*JobLimitStats, error)
 	JobList(ctx context.Context, params *JobListParams) ([]*rivertype.JobRow, error)
 	JobRescueMany(ctx context.Context, params *JobRescueManyParams) (*struct{}, error)
 	JobRetry(ctx context.Context, params *JobRetryParams) (*rivertype.JobRow, error)
@@ -397,13 +398,38 @@ type JobDeleteManyParams struct {
 }
 
 type JobGetAvailableParams struct {
-	ClientID       string
-	MaxAttemptedBy int
-	MaxToLock      int
-	Now            *time.Time
-	ProducerID     int64
-	Queue          string
-	Schema         string
+	AdvisoryLockPrefix int32
+	ClientID           string
+	LimitMetadataKey   string
+	LimitRules         []JobLimitRule
+	MaxAttemptedBy     int
+	MaxToLock          int
+	Now                *time.Time
+	ProducerID         int64
+	Queue              string
+	Schema             string
+}
+
+type JobLimitRule struct {
+	Key                string
+	Scope              string
+	MaxRunning         int
+	MaxStartsPerPeriod int
+	Period             time.Duration
+}
+
+type JobLimitStatsListParams struct {
+	MetadataKey string
+	RecentSince *time.Time
+	Schema      string
+}
+
+type JobLimitStats struct {
+	Key          string
+	Queue        string
+	Available    int
+	Running      int
+	RecentStarts int
 }
 
 type JobGetByIDParams struct {
