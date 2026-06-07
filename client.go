@@ -273,6 +273,16 @@ type Config struct {
 	// pooling mode.
 	PollOnly bool
 
+	// LimitMetadataKey is the metadata key used to match jobs to LimitRules.
+	//
+	// Defaults to "limit_key".
+	LimitMetadataKey string
+
+	// LimitRules configure claim-time capacity limits. Jobs whose metadata value
+	// at LimitMetadataKey matches a rule's Key will only be claimed when the
+	// rule has capacity. Jobs with no matching rule are unrestricted.
+	LimitRules []LimitRule
+
 	// Queues is a list of queue names for this client to operate on along with
 	// configuration for the queue like the maximum number of workers to run for
 	// each queue.
@@ -473,6 +483,8 @@ func (c *Config) WithDefaults() *Config {
 		JobInsertMiddleware:         c.JobInsertMiddleware,
 		JobTimeout:                  cmp.Or(c.JobTimeout, JobTimeoutDefault),
 		Logger:                      logger,
+		LimitMetadataKey:            cmp.Or(c.LimitMetadataKey, LimitMetadataKeyDefault),
+		LimitRules:                  c.LimitRules,
 		MaxAttempts:                 cmp.Or(c.MaxAttempts, MaxAttemptsDefault),
 		Middleware:                  c.Middleware,
 		PeriodicJobs:                c.PeriodicJobs,
@@ -520,6 +532,12 @@ func (c *Config) validate() error {
 	}
 	if c.JobTimeout < -1 {
 		return errors.New("JobTimeout cannot be negative, except for -1 (infinite)")
+	}
+	if c.LimitMetadataKey == "" {
+		return errors.New("LimitMetadataKey cannot be empty")
+	}
+	if err := validateLimitRules(c.LimitRules); err != nil {
+		return err
 	}
 	if c.MaxAttempts < 0 {
 		return errors.New("MaxAttempts cannot be less than zero")
@@ -2246,6 +2264,7 @@ func (c *Client[TTx]) producerAdd(queueName string, queueConfig QueueConfig) (*p
 	}
 
 	producer := newProducer(&c.baseService.Archetype, c.driver.GetExecutor(), c.pilot, &producerConfig{
+		AdvisoryLockPrefix:           c.config.AdvisoryLockPrefix,
 		ClientID:                     c.config.ID,
 		Completer:                    c.completer,
 		ErrorHandler:                 c.config.ErrorHandler,
@@ -2254,6 +2273,8 @@ func (c *Client[TTx]) producerAdd(queueName string, queueConfig QueueConfig) (*p
 		HookLookupByJob:              c.hookLookupByJob,
 		HookLookupGlobal:             c.hookLookupGlobal,
 		JobTimeout:                   c.config.JobTimeout,
+		LimitMetadataKey:             c.config.LimitMetadataKey,
+		LimitRules:                   driverLimitRules(c.config.LimitRules),
 		MaxWorkers:                   queueConfig.MaxWorkers,
 		MiddlewareLookupGlobal:       c.middlewareLookupGlobal,
 		Notifier:                     c.notifier,
@@ -2878,6 +2899,14 @@ func (c *Client[TTx]) queueUpdate(ctx context.Context, executorTx riverdriver.Ex
 
 // Schema returns the configured schema for the client.
 func (c *Client[TTx]) Schema() string { return c.config.Schema }
+
+func (c *Client[TTx]) LimitMetadataKey() string { return c.config.LimitMetadataKey }
+
+func (c *Client[TTx]) LimitRules() []LimitRule {
+	rules := make([]LimitRule, len(c.config.LimitRules))
+	copy(rules, c.config.LimitRules)
+	return rules
+}
 
 // QueueBundle is a bundle for adding additional queues. It's made accessible
 // through Client.Queues.

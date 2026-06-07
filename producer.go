@@ -67,9 +67,10 @@ func (ts *producerTestSignals) Init(tb testutil.TestingTB) {
 }
 
 type producerConfig struct {
-	ClientID     string
-	Completer    jobcompleter.JobCompleter
-	ErrorHandler ErrorHandler
+	AdvisoryLockPrefix int32
+	ClientID           string
+	Completer          jobcompleter.JobCompleter
+	ErrorHandler       ErrorHandler
 
 	// FetchCooldown is the minimum amount of time to wait between fetches of new
 	// jobs. Jobs will only be fetched *at most* this often, but if no new jobs
@@ -85,6 +86,8 @@ type producerConfig struct {
 	HookLookupByJob        *hooklookup.JobHookLookup
 	HookLookupGlobal       hooklookup.HookLookupInterface
 	JobTimeout             time.Duration
+	LimitMetadataKey       string
+	LimitRules             []riverdriver.JobLimitRule
 	MaxWorkers             int
 	MiddlewareLookupGlobal middlewarelookup.MiddlewareLookupInterface
 
@@ -756,13 +759,16 @@ func (p *producer) dispatchWork(workCtx context.Context, count int, fetchResultC
 	const maxAttemptedBy = 100
 
 	jobs, err := p.pilot.JobGetAvailable(ctx, p.exec, p.state, &riverdriver.JobGetAvailableParams{
-		ClientID:       p.config.ClientID,
-		MaxAttemptedBy: maxAttemptedBy,
-		MaxToLock:      count,
-		Now:            p.Time.NowOrNil(),
-		Queue:          p.config.Queue,
-		ProducerID:     p.id.Load(),
-		Schema:         p.config.Schema,
+		AdvisoryLockPrefix: p.config.AdvisoryLockPrefix,
+		ClientID:           p.config.ClientID,
+		LimitMetadataKey:   p.config.LimitMetadataKey,
+		LimitRules:         p.config.LimitRules,
+		MaxAttemptedBy:     maxAttemptedBy,
+		MaxToLock:          count,
+		Now:                p.Time.NowOrNil(),
+		Queue:              p.config.Queue,
+		ProducerID:         p.id.Load(),
+		Schema:             p.config.Schema,
 	})
 	if err != nil {
 		fetchResultCh <- producerFetchResult{err: err}
