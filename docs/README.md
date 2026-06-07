@@ -5,6 +5,9 @@ River is a robust high-performance job processing system for Go and Postgres.
 See [homepage], [docs], and [godoc], as well as the [River UI][riverui] and [its
 live demo][riveruidemo].
 
+Chinese documentation for this fork is available in [River 中文说明](README.zh-CN.md),
+[项目说明](project.zh-CN.md), and [Claim-time 限流中文说明](limits.zh-CN.md).
+
 Being built for Postgres, River encourages the use of the same database for
 application data and job queue. By enqueueing jobs transactionally along with
 other database changes, whole classes of distributed systems problems are
